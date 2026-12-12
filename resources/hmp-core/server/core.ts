@@ -113,6 +113,7 @@ function createCore(options: CoreOptions) {
     // The select each session is running; a session runs one at a time.
     const selecting = new WeakMap<HmpCoreSession<Player>, PendingSelect>();
     const deleting = new Set<number>();
+    const loading = (characterId: number) => [...sessionsByPlayer.values()].some((session) => selecting.get(session)?.characterId === characterId);
     // Sessions whose unloadCharacter is still waiting on its hmp:character:unloading handlers.
     const unloading = new WeakSet<HmpCoreSession<Player>>();
     const attempts = new Map<number, symbol>();
@@ -292,6 +293,7 @@ function createCore(options: CoreOptions) {
                     throw fail("HMP_CORE_DUPLICATE_SESSION", "This account already has an active session");
                 }
             }
+            if (attempts.get(id) !== token) return null;
 
             const session = {
                 player,
@@ -410,6 +412,7 @@ function createCore(options: CoreOptions) {
             if (running.characterId === id) return running.result;
             throw fail("HMP_CORE_CHARACTER_LOADING", "Another character is still loading for this player");
         }
+        if (deleting.has(id)) throw fail("HMP_CORE_CHARACTER_NOT_FOUND", "Character is being deleted");
         const pending: PendingSelect = { characterId: id, result: loadCharacter(player, session, id) };
         selecting.set(session, pending);
         try { return await pending.result; }
@@ -437,7 +440,6 @@ function createCore(options: CoreOptions) {
             // Another session of the account may have taken the character while this one unloaded its last.
             if (claimedElsewhere(character.id, session)) throw inUseError();
         }
-        if (deleting.has(character.id)) throw fail("HMP_CORE_CHARACTER_NOT_FOUND", "Character is being deleted");
         characterClaims.set(character.id, session);
         // emit() reports a handler's error itself and never rejects, so the load always reaches this check.
         await emit("hmp:character:loading", { session, character });
@@ -460,9 +462,8 @@ function createCore(options: CoreOptions) {
             throw fail("HMP_CORE_CHARACTER_NOT_FOUND", "Character does not belong to this account");
         }
         if (claimedElsewhere(character.id, session)) throw fail("HMP_CORE_CHARACTER_IN_USE", "Character is active in another session");
-        if (characterClaims.get(character.id) === session && session.character?.id !== character.id) {
-            throw fail("HMP_CORE_CHARACTER_IN_USE", "Character is still loading");
-        }
+        // A select and a delete each check for the other before their next await, so one of them always gives way.
+        if (loading(character.id)) throw fail("HMP_CORE_CHARACTER_IN_USE", "Character is still loading");
         if (deleting.has(character.id)) throw fail("HMP_CORE_CHARACTER_IN_USE", "Character is already being deleted");
         deleting.add(character.id);
         try {

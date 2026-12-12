@@ -74,6 +74,8 @@ function ledgerDatabase(balances: Array<[number, number]>, ledger: { from: numbe
     return { database, rows };
 }
 
+let rejectEvents = false;
+
 function setup() {
     let accountSequence = 0;
     let transactionSequence = 0;
@@ -241,7 +243,7 @@ function setup() {
             async input(_player: unknown, value: unknown) { inputs.push(value); return inputChoices.shift() ?? null; },
             async alert(_player: unknown, value: unknown) { alerts.push(value); return alertChoices.shift() ?? null; },
         } as never,
-        events: { emit(name: string, payload: unknown) { events.push({ name, payload }); } },
+        events: { emit(name: string, payload: unknown) { events.push({ name, payload }); return rejectEvents ? Promise.reject(new AggregateError([new Error("listener failed")])) : undefined; } },
         logger: { info: () => true, warn: () => true, error: () => true },
         migrations: [],
         now: () => clock,
@@ -324,6 +326,26 @@ test("exchanges native Galleons for bank balance in both directions", async () =
     assert.strictEqual(withdrawn.status, "completed");
     assert.strictEqual(state.counts.get("native:galleons"), 75);
     assert.strictEqual((await state.service.accounts.get(account.id))?.balance, 25);
+});
+
+test("a listener that rejects is logged, not left as an unhandled rejection", async () => {
+    const state = setup();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    rejectEvents = true;
+    try {
+        const account = await state.service.accounts.personal(state.player);
+        assert.strictEqual((await state.service.transactions.credit(account, 10, { resource: "test", reference: "rejected-credit" })).status, "completed");
+        assert.strictEqual((await state.service.cash.deposit(state.player, account, 20, { reference: "rejected-in" })).status, "completed");
+        assert.strictEqual((await state.service.cash.withdraw(state.player, account, 5, { reference: "rejected-out" })).status, "completed");
+        await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+        rejectEvents = false;
+        process.off("unhandledRejection", onUnhandled);
+    }
+    assert.deepStrictEqual(unhandled, []);
+    assert.ok(state.events.some((event) => event.name === "hmp:banking:withdrawn"));
 });
 
 test("compensates a withdrawal when native cash delivery fails", async () => {
@@ -413,4 +435,24 @@ test("returns a compensated transfer to a source close to the safe integer limit
     assert.strictEqual(compensated.status, "compensated");
     assert.strictEqual(ledger.rows.get(1)!.balance, near + 5);
     assert.strictEqual(ledger.rows.get(2)!.balance, 0);
+});
+
+test("a menu transfer checks the sender's access again before it moves money", async () => {
+    const state = setup();
+    await state.service.start();
+    state.service.organizations.register({ id: "guild", resource: "test", label: "Guild", rules: [{ group: "job:clerk", minimumGrade: 0, permissions: ["view", "transfer"] }] });
+    await Promise.resolve();
+    const org = (await state.service.accounts.organization("guild"))!;
+    const personal = await state.service.accounts.personal(state.player);
+    await state.service.transactions.credit(org, 100, { resource: "test", reference: "org-fund" });
+    state.groups.set("job:clerk", 0);
+    state.contextChoices.push("transfer");
+    state.inputChoices.push({ account: personal.number, amount: 100, memo: "last pay" });
+    state.alertChoices.push("confirm");
+    const shift = state.inputChoices.shift.bind(state.inputChoices);
+    state.inputChoices.shift = (() => { state.groups.delete("job:clerk"); return shift(); }) as never;
+
+    assert.strictEqual(await state.service.ui.open(state.player, org.id), null);
+    assert.strictEqual((await state.service.accounts.organization("guild"))!.balance, 100, "organization funds moved without transfer access");
+    assert.strictEqual((await state.service.accounts.personal(state.player)).balance, 0);
 });
