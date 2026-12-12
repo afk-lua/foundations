@@ -7,6 +7,41 @@ pre-`1.0.0` policy documented in [COMPATIBILITY.md](COMPATIBILITY.md#version-pol
 
 ### Added
 
+- ArcaneMP `1.17` and `1.18` support. Every new call is feature-detected, so an older host keeps the
+  behaviour it had; [COMPATIBILITY.md](COMPATIBILITY.md#arcanemp-117-and-118) lists what each resource uses
+  and what an older host gets. Client-reported events (`playerDamaged`, `killerNpcId`, `npcSpellHit`,
+  `gateSolved`, save rows and beacons) are checked, rate-limited and capped, and never grant rewards.
+- `hmp-lib` puts a shortcut registered with a `label` on the game's Controls page through `Keybinds`, so
+  players rebind it there. `hmp-interact` (Interact), `hmp-duels` (the clash push key), `hmp-audio` (the
+  voice volume keys) and `hmp-emotes` (`menuKey`, off by default) use it, and their prompts and strips
+  show the key the player bound.
+- `hmp-emotes` fills the game's emote wheel with a player's first eight playable favourites, held open
+  with `wheel.key` (K by default); the server plays a pick after it checks the player may play it.
+- `hmp-spells` passes `category`, `needsTarget`, `stats.outOfCombatCooldownRate`, `record` and asset-path
+  or `"none"` parts to `Spells.define`, and holds 128 defined spells. New exports: `cooldown` and
+  `clearCooldowns` (`player.setSpellCooldown`, kept per owner in character metadata, refusing reported casts
+  and sent again when the character loads; `clearCooldowns` leaves other owners' cooldowns standing),
+  per-owner `casting.block` (`Spells.blockCasts`), and `castRecord` (`Spells.castRecord`, including
+  `"Nox"`); `castingLock.putOutLumos` (off by default) puts Lumos out when a lock begins. An older host
+  that refuses the newer definition fields gets the spell without them and a warning.
+- `hmp-duels` ends both duellists' loadout and defined-spell cooldowns when the fight starts
+  (`resetCooldowns`, on by default on ArcaneMP `1.18` with `hmp-spells` running).
+- `hmp-npcs` exports `setOwner` and `verifyClaim`, relays checked `npcSpellHit`, `playerDamaged` and
+  `killerNpcId` claims as `hmp:npcs:spellHit`, `hmp:npcs:playerDamaged` and `hmp:npcs:playerKilled`, and
+  takes a spawn `health`. `hmp-gauntlet` and `hmp-expeditions` move a fallen or departed fighter's enemies
+  to the fighters still up and tell the fighters which enemy felled whom.
+- `hmp-interact` lets a `seat` ride a world object through `player.attachTo`; the seat is freed when the
+  host reports `playerDetached`.
+- `hmp-doors` can hold a solved Arithmancy door open for everyone (`arithmancy.share: "session"`, off by
+  default), and `/doors list` and `/doors gates` copy the nearest path to the clipboard.
+- `hmp-characters` copies JSON through `Game.setClipboard` and says when the clipboard is busy.
+- `hmp-houses` adds `commonRooms.bar` and `unbar`, which keep a common-room entrance shut for one character
+  through `player.commonRoomsBarred`. A restarted `hmp-houses` now gives common-room grants and bars back to
+  every player already in a character; before, grants were lost until the player loaded a character again.
+- `hmp-beasts` adds `release.wild` (off by default): a released beast flees players.
+- `hmp-progression` adds `gameSave` (off by default): each character's puzzle and story save rows and Merlin
+  trial beacons are kept in two new tables and written back when the character loads, capped by
+  `gameSaveLimit`.
 - `hmp-doors` rules the Arithmancy doors as the gate kind `arithmancyDoor`, which ArcaneMP `1.17` added
   to `Gates`: an `allow` with `"gates": "*"`, `"kind": "arithmancyDoor"` and `"open": true` opens them and
   skips the puzzle, and `/doors gates` lists them. A kindless `"gates": "*"` rule now covers them too, as the README
@@ -42,6 +77,9 @@ pre-`1.0.0` policy documented in [COMPATIBILITY.md](COMPATIBILITY.md#version-pol
 
 ### Changed
 
+- `hmp-admin` hides the admin's own body with `LocalPlayer.setVisible`, the `1.16` name of
+  `setVisibility`, and ends the landing protection on `localLanded` instead of polling the height on a
+  host that has it.
 - `hmp-doors` and `hmp-spells` re-resolve only the players a group change is about. Every
   `hmp:groups:changed` re-resolved every online player, which reads their groups and character metadata from
   the database and sends each a new policy; hmp-houses and hmp-jobs set groups on every character load, so a
@@ -57,6 +95,20 @@ pre-`1.0.0` policy documented in [COMPATIBILITY.md](COMPATIBILITY.md#version-pol
   while the player's bag was still loading was lost at the next save. Calls that read the same bag at the
   same time now share one copy, so each save carries every change before it. A beast caught while the bag
   loads is stored once, also when the bag is adopted from the game, and stays in the player's bag.
+- `hmp-core` no longer deletes a character that is still loading. `characters.delete` only refused a
+  character claimed by another session or already active, and a load claims the character before it sets
+  it, so a delete sent right after a select went through: the load then finished and the player played a
+  deleted character whose slot was free again. A delete is now refused with
+  `HMP_CORE_CHARACTER_IN_USE` for as long as a select of that character is running, the unload of the
+  previous character included, and a select that comes while the delete is running is refused with
+  `HMP_CORE_CHARACTER_NOT_FOUND`.
+- `hmp-jobs` pays a salary again once an employer short of Galleons is topped up. The scheduler builds one
+  bank reference per pay period, and `hmp-banking` keeps a reference whose transfer failed as failed and
+  refuses it from then on, so every later run of that period failed with "already been used" and the
+  employee was never paid again. The scheduler now checks that the employer's account covers the salary
+  before it writes to the ledger, so a short account adds no failed rows and the salary goes out within a
+  minute of the top-up. A period whose transfer still failed moves on to a new attempt reference (`:r1`,
+  `:r2`, ...), at most once per pay interval; a completed one still replays, so nobody is paid twice.
 - A listener that throws on an event a Foundations resource raises is now logged instead of becoming an
   unhandled rejection charged to that resource. `Events.emit` returns a promise that rejects when a handler
   fails, and `hmp-banking`, `hmp-shops`, `hmp-business` and `hmp-jobs` wrapped it in a `try` that never saw
