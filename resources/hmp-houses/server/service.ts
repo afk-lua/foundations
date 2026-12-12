@@ -24,6 +24,9 @@ function grantedRooms(value: unknown): HmpHouseId[] {
 
 function createHousesService(dependencies: HousesDependencies): HousesService {
     const { repository, core, events, logger, config, migrations } = dependencies;
+    function emit(eventName: string, payload: Record<string, unknown>): void {
+        void Promise.resolve(events.emit(eventName, payload)).catch((error: unknown) => { logger.warn(`[hmp-houses] a ${eventName} listener failed: ${messageOf(error)}`); });
+    }
     const now = dependencies.now || Date.now;
     const startedAt = now();
     const syncedPlayers = new Set<number>();
@@ -51,6 +54,7 @@ function createHousesService(dependencies: HousesDependencies): HousesService {
         }).catch((error) => {
             state = "degraded";
             lastError = messageOf(error).slice(0, 191);
+            startPromise = null;
             throw error;
         });
         return startPromise;
@@ -131,7 +135,7 @@ function createHousesService(dependencies: HousesDependencies): HousesService {
         await project(targetCharacterId, house);
         const player = typeof target === "number" ? onlinePlayer(targetCharacterId) : target;
         if (player) applyNative(player, house);
-        if (result.previousHouse !== house) events.emit("hmp:houses:changed", { player, character: player ? core.characters.active(player) : null, membership: result.membership, previousHouse: result.previousHouse });
+        if (result.previousHouse !== house) emit("hmp:houses:changed", { player, character: player ? core.characters.active(player) : null, membership: result.membership, previousHouse: result.previousHouse });
         return result.membership;
     }
 
@@ -143,7 +147,7 @@ function createHousesService(dependencies: HousesDependencies): HousesService {
         await project(targetCharacterId, null);
         const player = typeof target === "number" ? onlinePlayer(targetCharacterId) : target;
         if (player) applyNative(player, null);
-        if (previousHouse) events.emit("hmp:houses:changed", { player, character: player ? core.characters.active(player) : null, membership: null, previousHouse });
+        if (previousHouse) emit("hmp:houses:changed", { player, character: player ? core.characters.active(player) : null, membership: null, previousHouse });
         return previousHouse !== null;
     }
 
@@ -192,17 +196,17 @@ function createHousesService(dependencies: HousesDependencies): HousesService {
         const begun = await repository.beginPoint(draft);
         assertReplay(begun.transaction, draft);
         if (begun.transaction.status === "failed") throw new Error(`House point transaction '${draft.reference}' failed: ${begun.transaction.error}`);
-        const shouldEmit = begun.transaction.status !== "completed";
-        let transaction: HmpHousePointTransaction;
-        try { transaction = begun.transaction.status === "completed" ? begun.transaction : await repository.applyPoint(draft.reference, config.allowNegativePoints); }
+        let applied = false;
+        let transaction: HmpHousePointTransaction = begun.transaction;
+        try { if (begun.transaction.status !== "completed") ({ applied, transaction } = await repository.applyPoint(draft.reference, config.allowNegativePoints)); }
         catch (error) {
             if (begun.transaction.status === "pending") await repository.failPoint(draft.reference, messageOf(error));
             pendingTransactions = (await repository.pendingPoints(200)).length;
             throw error;
         }
         pendingTransactions = (await repository.pendingPoints(200)).length;
-        if (shouldEmit) {
-            events.emit("hmp:houses:points", { transaction, standing: await repository.standing(transaction.house) });
+        if (applied) {
+            emit("hmp:houses:points", { transaction, standing: await repository.standing(transaction.house) });
             await followLeader();
             await queueHourglasses();
         }
@@ -215,11 +219,10 @@ function createHousesService(dependencies: HousesDependencies): HousesService {
         const existing = await repository.pointTransaction(reference);
         if (!existing) throw new Error(`House point transaction '${reference}' does not exist`);
         if (existing.status === "failed") throw new Error(`House point transaction '${reference}' failed: ${existing.error}`);
-        const shouldEmit = existing.status !== "completed";
-        const transaction = shouldEmit ? await repository.applyPoint(reference, config.allowNegativePoints) : existing;
+        const { applied, transaction } = existing.status === "completed" ? { applied: false, transaction: existing } : await repository.applyPoint(reference, config.allowNegativePoints);
         pendingTransactions = (await repository.pendingPoints(200)).length;
-        if (shouldEmit) {
-            events.emit("hmp:houses:points", { transaction, standing: await repository.standing(transaction.house), recovered: true });
+        if (applied) {
+            emit("hmp:houses:points", { transaction, standing: await repository.standing(transaction.house), recovered: true });
             await followLeader();
             await queueHourglasses();
         }

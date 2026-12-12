@@ -139,8 +139,7 @@ function createBusinessService(dependencies: BusinessDependencies): BusinessServ
     let treasuryWarned = false;
 
     const emit = (name: string, payload: unknown): void => {
-        try { events.emit(name, payload); }
-        catch (error) { logger.warn(`[hmp-business] listener for '${name}' failed`, error); }
+        void Promise.resolve(events.emit(name, payload)).catch((error: unknown) => { logger.warn(`[hmp-business] listener for '${name}' failed`, error); });
     };
 
     function playerId(player: Player): number {
@@ -605,6 +604,7 @@ function createBusinessService(dependencies: BusinessDependencies): BusinessServ
         const { offer, stock } = normalizeOffer(record.business.id, shop.id, raw, boundsFor(record.business.currency));
         if (!inventory.items.get(offer.item)) throw businessError("HMP_BUSINESS_ITEM", `Item '${offer.item}' does not exist.`);
         const before = record.offers.get(offerKey(shop.id, offer.id)) || null;
+        if (before && before.item !== offer.item) throw businessError("HMP_BUSINESS_OFFER", `Offer '${offer.id}' sells ${before.item}; add a new offer for ${offer.item}.`);
         if (offer.unlimited && !before?.unlimited && !trusted) throw businessError("HMP_BUSINESS_ADMIN", "Only an administrator can offer unlimited stock.");
         if (offer.sellPrice !== undefined && !trusted) throw businessError("HMP_BUSINESS_BUYBACK", "Buyback prices derive from the item's reference value; set a buyback ratio instead.");
         if (offer.buybackRatio !== null && offer.buybackRatio !== (before?.buybackRatio ?? null)) {

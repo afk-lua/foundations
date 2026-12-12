@@ -2,14 +2,16 @@ import assert = require("node:assert");
 import { test } from "node:test";
 import normalizeModule = require("../shared/normalize");
 import schemaModule = require("../server/schema");
+import repositoryModule = require("../server/repository");
 import serviceModule = require("../server/service");
 import type { HmpBankAccount, HmpBankTransaction } from "../../hmp-banking/types";
 import type { HmpEmployment, HmpJobAuditEntry } from "../types";
-import type { AuditDraft, EmploymentMutation, JobsRepository, Player } from "../server/internal";
+import type { AuditDraft, Database, EmploymentMutation, JobsRepository, Player } from "../server/internal";
 
 const { normalizeJob } = normalizeModule;
 const { migrations } = schemaModule;
 const { createJobsService } = serviceModule;
+const { createRepository } = repositoryModule;
 
 function definition() {
     return {
@@ -58,6 +60,8 @@ function setup() {
     const answer = async (_player: Player, request: unknown) => { uiRequests.push(request); return uiAnswers.shift() ?? null; };
     const accounts = new Map<string, HmpBankAccount>();
     const transactions: HmpBankTransaction[] = [];
+    let ledgerReads = 0;
+    let transfersFail = false;
     const key = (characterId: number, jobId: string) => `${characterId}:${jobId}`;
     const copy = (employment: HmpEmployment) => ({ ...employment });
 
@@ -124,12 +128,12 @@ function setup() {
             },
         },
         transactions: {
-            async get(reference: string) { return transactions.find((entry) => entry.reference === reference) || null; },
+            async get(reference: string) { ledgerReads++; return transactions.find((entry) => entry.reference === reference) || null; },
             async transfer(from: HmpBankAccount, to: HmpBankAccount, amount: number, options: { reference: string; resource: string; memo: string; metadata: Record<string, unknown> }) {
                 const used = transactions.find((entry) => entry.reference === options.reference);
                 if (used?.status === "completed") return used;
                 if (used) throw Object.assign(new Error(`Transaction reference '${options.reference}' has already been used.`), { code: "HMP_BANK_REFERENCE" });
-                if (from.balance < amount) {
+                if (transfersFail || from.balance < amount) {
                     transactions.push({ id: nextTransaction++, reference: options.reference, type: "transfer", actorCharacterId: null, fromAccountId: from.id, toAccountId: to.id, currency: "galleons", amount, memo: options.memo, metadata: options.metadata, resource: options.resource, status: "failed", error: "bank account has insufficient funds", createdAt: new Date(clock), appliedAt: null, completedAt: null });
                     throw Object.assign(new Error("bank account has insufficient funds"), { code: "HMP_BANK_FUNDS" });
                 }
@@ -164,7 +168,14 @@ function setup() {
         clearInterval: (() => undefined) as never,
     });
 
-    return { service, player, employments, audit, groups, interactions, organizations, emitted, accounts, transactions, uiRequests, uiAnswers, advance(milliseconds: number) { clock += milliseconds; } };
+    return { service, player, employments, audit, groups, interactions, organizations, emitted, accounts, transactions, uiRequests, uiAnswers,
+        advance(milliseconds: number) { clock += milliseconds; },
+        ledgerReads: () => ledgerReads,
+        failTransfers(value: boolean) { transfersFail = value; },
+        failedTransaction(reference: string) {
+            transactions.push({ id: nextTransaction++, reference, type: "transfer", actorCharacterId: null, fromAccountId: 1, toAccountId: 2, currency: "galleons", amount: 25, memo: "", metadata: {}, resource: "hmp-jobs", status: "failed", error: "", createdAt: new Date(clock), appliedAt: null, completedAt: null });
+        },
+    };
 }
 
 test("normalizes jobs, cumulative grades, payroll and duty points", () => {
@@ -207,7 +218,7 @@ test("persists employment, mirrors core groups and inherits permissions", async 
     assert.strictEqual(state.groups.has("12:job:professor"), false);
 });
 
-test("tracks one duty job, audits transitions and clocks out for switches", async () => {
+test("tracks one duty job, audits transitions and clocks out only when a switch goes ahead", async () => {
     const state = setup();
     await state.service.start();
     state.service.jobs.register(definition());
@@ -215,7 +226,12 @@ test("tracks one duty job, audits transitions and clocks out for switches", asyn
     const duty = await state.service.duty.set(state.player, "professor", true);
     assert.strictEqual(duty?.characterId, 12);
     assert.strictEqual(state.service.duty.isOnDuty(state.player, "professor"), true);
+    await state.service.maySwitch({ player: state.player, allow: false, reason: "a bank operation is running" });
+    assert.strictEqual(state.service.duty.isOnDuty(state.player, "professor"), true);
+    assert.ok(!state.audit.some((entry) => entry.action === "duty_off"), "a refused switch ended the duty");
     await state.service.maySwitch({ player: state.player, allow: true });
+    state.service.disconnect(state.player);
+    await new Promise((resolve) => setImmediate(resolve));
     assert.strictEqual(state.service.duty.get(state.player), null);
     assert.ok(state.audit.some((entry) => entry.action === "duty_on"));
     assert.ok(state.audit.some((entry) => entry.action === "duty_off"));
@@ -238,28 +254,65 @@ test("pays funded salaries only when due and on duty", async () => {
     assert.strictEqual((await state.service.payroll.run("professor")).length, 0);
 });
 
-test("pays a salary once the employer has the funds again after a failed payroll", async () => {
+test("leaves the ledger alone while the employer is short and pays after the top-up", async () => {
     const state = setup();
     await state.service.start();
     state.service.jobs.register(definition());
     await state.service.employment.hire(state.player, "professor", 5, { resource: "test" });
     await state.service.duty.set(state.player, "professor", true);
     state.accounts.get("organization:hogwarts")!.balance = 10;
-    state.advance(60_000);
-    assert.strictEqual((await state.service.payroll.run("professor")).length, 0, "an employer short of funds pays nothing");
-    state.advance(60_000);
-    assert.strictEqual((await state.service.payroll.run("professor")).length, 0, "and still nothing while it stays short");
+    for (let tick = 0; tick < 30; tick++) {
+        state.advance(60_000);
+        assert.strictEqual((await state.service.payroll.run("professor")).length, 0);
+    }
+    assert.strictEqual(state.transactions.length, 0);
     state.accounts.get("organization:hogwarts")!.balance = 500;
     state.advance(60_000);
     const paid = await state.service.payroll.run("professor");
-    assert.strictEqual(paid.length, 1, "the salary is paid once the account is topped up");
+    assert.strictEqual(paid.length, 1);
     assert.strictEqual(state.accounts.get("personal:12")?.balance, 25);
-    assert.strictEqual(state.transactions.filter((entry) => entry.status === "completed").length, 1);
-    assert.match(paid[0].transaction.reference, /:r2$/);
-    state.advance(60_000);
+    assert.doesNotMatch(paid[0].transaction.reference, /:r\d+$/);
+});
+
+test("retries a failed salary transfer once per pay interval", async () => {
+    const state = setup();
+    await state.service.start();
+    const job = definition();
+    state.service.jobs.register({ ...job, payroll: { ...job.payroll, intervalMs: 600_000 } });
+    await state.service.employment.hire(state.player, "professor", 5, { resource: "test" });
+    await state.service.duty.set(state.player, "professor", true);
+    state.failTransfers(true);
+    state.advance(600_000);
+    for (let tick = 0; tick < 30; tick++) {
+        assert.strictEqual((await state.service.payroll.run("professor")).length, 0);
+        state.advance(60_000);
+    }
+    assert.strictEqual(state.transactions.length, 3);
+    state.failTransfers(false);
+    const paid = await state.service.payroll.run("professor");
+    assert.strictEqual(paid.length, 1);
+    assert.match(paid[0].transaction.reference, /:r3$/);
+    assert.strictEqual(state.accounts.get("personal:12")?.balance, 25);
+    state.advance(600_000);
     const next = await state.service.payroll.run("professor");
-    assert.strictEqual(next.length, 1, "the next period is paid on its own reference");
+    assert.strictEqual(next.length, 1);
     assert.doesNotMatch(next[0].transaction.reference, /:r\d+$/);
+});
+
+test("finds the next payroll attempt after a restart in a few reads", async () => {
+    const state = setup();
+    await state.service.start();
+    state.service.jobs.register(definition());
+    const employment = await state.service.employment.hire(state.player, "professor", 5, { resource: "test" });
+    await state.service.duty.set(state.player, "professor", true);
+    const due = new Date(employment.lastPaidAt!).getTime() + 60_000;
+    const base = `jobpay:professor:12:${Math.floor(due / 1000).toString(36)}`;
+    for (let attempt = 0; attempt < 1_000; attempt++) state.failedTransaction(attempt ? `${base}:r${attempt.toString(36)}` : base);
+    state.advance(60_000);
+    const before = state.ledgerReads();
+    const paid = await state.service.payroll.run("professor");
+    assert.strictEqual(paid[0]?.transaction.reference, `${base}:r${(1_000).toString(36)}`);
+    assert.ok(state.ledgerReads() - before <= 24, `${state.ledgerReads() - before} reads`);
 });
 
 test("caps hiring, grade changes and dismissal below the actor's own grade", async () => {
@@ -337,4 +390,24 @@ test("management menu hides grades and greys out employees at or above the manag
     state.uiAnswers.push("employee:10");
     await assert.rejects(state.service.ui.manage(state.player, "professor"), { code: "HMP_JOBS_RANK" });
     assert.strictEqual((await employment.get(10, "professor"))?.status, "employed");
+});
+
+test("reads the last payday as the stored instant, whatever the session time zone", async () => {
+    const paidAt = Date.UTC(2026, 11, 12, 10, 0, 0);
+    const queries: string[] = [];
+    const database = {
+        transaction() { throw new Error("not used"); },
+        async query(sql: string) {
+            queries.push(sql);
+            return [{
+                character_id: "12", character_name: "Minerva McGonagall", job_id: "professor", grade: "5", status: "employed", is_active: 1, hired_by: null,
+                hired_at: "2026-12-01 09:00:00", updated_at: "2026-12-01 09:00:00", terminated_at: null,
+                last_paid_at: "2026-12-12 19:00:00", last_paid_epoch: String(paidAt / 1000),
+            }];
+        },
+    } as unknown as Database;
+
+    const [employment] = await createRepository(database).employees("professor");
+    assert.match(queries[0]!, /UNIX_TIMESTAMP\(employment\.last_paid_at\) AS last_paid_epoch/);
+    assert.strictEqual(new Date(employment!.lastPaidAt!).getTime(), paidAt);
 });
