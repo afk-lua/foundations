@@ -402,8 +402,29 @@ async function run(): Promise<void> {
         repo.hold(null);
         release();
         await Promise.all([attaching, caught]);
+        assert.deepStrictEqual(native.native.bagOf(gwen).map((entry) => entry.species).sort(), ["Hippogriff", "Niffler"]);
         await service.bag.give(gwen, { species: "Niffler", color: "Default", gender: "male" });
         assert.deepStrictEqual(repo.stored(71).map((entry) => entry.species).sort(), ["Hippogriff", "Niffler", "Niffler"]);
+    }
+
+    for (const order of ["attach", "catch"] as const) {
+        const hana: FakePlayer = { id: 8, nickname: "Hana", characterId: 72 };
+        const { service, native, repo, emitted } = setup({ players: [hana] });
+        native.catchInto(hana, "Hippogriff");
+        let release!: () => void;
+        repo.hold(new Promise<void>((resolve) => { release = resolve; }));
+        const starting = service.ready();
+        while (service.status().state === "starting") await Promise.resolve();
+        if (order === "attach") await new Promise((resolve) => setImmediate(resolve));
+        const caught = native.catchInto(hana, "Niffler");
+        const capturing = service.captured(hana, caught);
+        repo.hold(null);
+        release();
+        await Promise.all([starting, capturing]);
+        assert.deepStrictEqual(repo.stored(72).map((entry) => entry.species).sort(), ["Hippogriff", "Niffler"], order);
+        assert.strictEqual(emitted.filter((event) => event.eventName === "hmp:beasts:captured").length, 1);
+        await service.released(hana, native.releaseFrom(hana, caught.id), { x: 0, y: 0, z: 0 });
+        assert.deepStrictEqual(repo.stored(72).map((entry) => entry.species), ["Hippogriff"], order);
     }
 
     // A catch with no character loaded is not kept anywhere.

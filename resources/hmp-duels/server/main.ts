@@ -58,7 +58,7 @@ function announceRating(recorded: RecordedDuel, draft: MatchDraft): void {
         loserPlayerId: loserHeld ? draft.loser.playerId : null,
         unrated: recorded.unrated,
     };
-    Events.emit("hmp:duels:rated", payload);
+    void Promise.resolve(Events.emit("hmp:duels:rated", payload)).catch((error: unknown) => logger.warn(`A duel rating listener failed: ${messageOf(error)}`));
     for (const [side, held, change] of [[draft.winner, winnerHeld, match.winner], [draft.loser, loserHeld, match.loser]] as const) {
         if (!held) continue;
         const player = PlayerManager.getById(side.playerId);
@@ -150,7 +150,7 @@ const clashes = createClashService<HmpDuelPlayer>({
             });
         } catch (error) { logger.warn(`Could not show the clash strip: ${messageOf(error)}`); }
     },
-    finished: (event: HmpDuelClashEvent) => { Events.emit("hmp:duels:clashed", event); },
+    finished: (event: HmpDuelClashEvent) => { void Promise.resolve(Events.emit("hmp:duels:clashed", event)).catch((error: unknown) => logger.warn(`A clash listener failed: ${messageOf(error)}`)); },
     warn: (message) => logger.warn(message),
 });
 
@@ -201,9 +201,10 @@ async function promptChallenge(target: HmpDuelPlayer, challenger: HmpDuelPlayer)
         content: `${challenger.nickname} challenges you to a non-lethal duel. The loser kneels; nobody dies.`,
         confirmLabel: "Accept", cancelLabel: "Decline", cancel: true, timeoutMs: invitationTtlSeconds * 1000,
     });
+    if (answer === null) return;
     if (answer === "confirm") {
-        if (await duels.accept(target)) ui.notify(target, { title: "Wizard's duel", description: "Challenge accepted.", tone: "success" });
-    } else await duels.decline(target, answer === null ? "challenge expired" : "challenge declined");
+        if (await duels.accept(target, challenger)) ui.notify(target, { title: "Wizard's duel", description: "Challenge accepted.", tone: "success" });
+    } else await duels.decline(target, "challenge declined", challenger);
 }
 
 if (loaded.enableCommands !== false) Events.on("chatCommand", (player: HmpDuelPlayer, _message: unknown, rawCommand: unknown, rawArgs: unknown) => {

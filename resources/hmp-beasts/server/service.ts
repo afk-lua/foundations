@@ -30,6 +30,8 @@ function createBeastService<P extends HmpBeastPlayer>(deps: BeastsDependencies<P
     // Saves for one character run one after another, so an older bag never lands on a newer one.
     const writes = new Map<number, Promise<void>>();
     const loads = new Map<number, Promise<{ found: boolean; beasts: HmpStoredBeast[] }>>();
+    // Beasts caught while the player's bag was still loading: the game's entry id and the uid each was stored under.
+    const early = new Map<number, Map<number, string>>();
 
     const warn = (message: string) => deps.logger?.warn(message);
     // A function, not a narrowed read: stop() can land during any await.
@@ -37,6 +39,7 @@ function createBeastService<P extends HmpBeastPlayer>(deps: BeastsDependencies<P
     const bump = (playerId: number) => {
         const next = (generations.get(playerId) || 0) + 1;
         generations.set(playerId, next);
+        early.delete(playerId);
         return next;
     };
     const characterOf = (player: P): number | null => core.characters.active(player)?.id ?? null;
@@ -116,14 +119,21 @@ function createBeastService<P extends HmpBeastPlayer>(deps: BeastsDependencies<P
         if (generations.get(player.id) !== generation || stopped()) return;
         const bag: PlayerBag = { characterId, entries: new Map() };
         bags.set(player.id, bag);
+        const caught = early.get(player.id);
+        early.delete(player.id);
         if (native && !row.found && adopt) {
             // Started mid-session with nothing stored for this character yet: keep what its game already holds.
             const kept = row.beasts;
-            kept.push(...native.bagOf(player).map((entry): HmpStoredBeast => {
-                const beast = { uid: uid(), species: entry.species, color: entry.color, gender: entry.gender, name: entry.name || "", caughtAt: now() };
+            for (const entry of native.bagOf(player)) {
+                const known = caught?.get(entry.id);
+                if (known && kept.some((beast) => beast.uid === known)) {
+                    bag.entries.set(entry.id, known);
+                    continue;
+                }
+                const beast: HmpStoredBeast = { uid: uid(), species: entry.species, color: entry.color, gender: entry.gender, name: entry.name || "", caughtAt: now() };
                 bag.entries.set(entry.id, beast.uid);
-                return beast;
-            }));
+                kept.push(beast);
+            }
             cache.set(characterId, kept);
             if (kept.length) await persist(characterId, kept).catch(() => undefined);
             return;
@@ -326,13 +336,22 @@ function createBeastService<P extends HmpBeastPlayer>(deps: BeastsDependencies<P
         async captured(player: P, captured: NativeCapturedBeast) {
             await settled();
             if (state === "stopped") return;
-            const bag = bags.get(player.id);
-            const characterId = bag?.characterId ?? characterOf(player);
+            const generation = generations.get(player.id);
+            const characterId = bags.get(player.id)?.characterId ?? characterOf(player);
             if (characterId === null) {
                 warn(`#${player.id} caught a ${captured.species} with no character loaded; it is not kept`);
                 return;
             }
+            const loaded = bags.has(player.id);
             const beasts = await stored(characterId);
+            const current = bags.get(player.id);
+            const bag = current?.characterId === characterId ? current : undefined;
+            const adopted = bag?.entries.get(captured.id);
+            const kept = adopted ? beasts.find((entry) => entry.uid === adopted) : undefined;
+            if (kept) {
+                deps.emit("hmp:beasts:captured", { player, characterId, beast: copy(kept) });
+                return;
+            }
             const beast: HmpStoredBeast = {
                 uid: uid(),
                 species: captured.species,
@@ -342,7 +361,17 @@ function createBeastService<P extends HmpBeastPlayer>(deps: BeastsDependencies<P
                 caughtAt: now(),
             };
             beasts.push(beast);
-            bag?.entries.set(captured.id, beast.uid);
+            if (!bag) {
+                if (generations.get(player.id) === generation) {
+                    if (!early.has(player.id)) early.set(player.id, new Map());
+                    early.get(player.id)!.set(captured.id, beast.uid);
+                }
+            } else if (loaded || !native || native.bagOf(player).some((entry) => entry.id === captured.id)) {
+                bag.entries.set(captured.id, beast.uid);
+            } else {
+                // The bag finished loading first and emptied the game's, this catch included.
+                giveToGame(player, bag, beast);
+            }
             try { await persist(characterId, beasts); }
             catch { return; }
             deps.emit("hmp:beasts:captured", { player, characterId, beast: copy(beast) });
@@ -387,6 +416,7 @@ function createBeastService<P extends HmpBeastPlayer>(deps: BeastsDependencies<P
             bags.clear();
             cache.clear();
             loads.clear();
+            early.clear();
         },
     };
     return service;
